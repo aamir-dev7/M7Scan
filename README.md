@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/m7scan-social-preview.png" alt="M7Scan interface illustration for replacing an old product name across a forked repository" width="100%">
+<img src="assets/m7scan-social-preview.png" alt="M7Scan GitHub fork rebrand cover showing the app interface and product name replacement" width="100%">
 
 # M7Scan
 
@@ -13,7 +13,7 @@
 
 M7Scan is a Windows desktop find and replace tool for folders and software projects. A common use is rebranding a fork: replace the old product name with yours across the checked project tree, review the matches, then export a rebranded copy. It counts files and folders, lists extensions, and starts with every item selected. Untick anything you want to leave alone.
 
-![Illustrative M7Scan interface workflow using sample labels: choose a fork, replace the product name, review the matches, and export](assets/repo-fork-rebrand-workflow.png)
+![Illustrated GitHub fork rebrand workflow: choose a project, replace its old name in M7Scan, review changes, then export or apply in the same folder](assets/repo-fork-rebrand-workflow.png)
 
 ## Choose what changes
 
