@@ -1,0 +1,65 @@
+<div align="center">
+
+<img src="assets/m7scan-social-preview.png" alt="M7Scan interface illustration for replacing an old product name across a forked repository" width="100%">
+
+# M7Scan
+
+**Find and replace across a project folder. See every planned change before it is written.**
+
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-555)
+
+</div>
+
+M7Scan is a Windows desktop find and replace tool for folders and software projects. A common use is rebranding a fork: replace the old product name with yours across the checked project tree, review the matches, then export a rebranded copy. It counts files and folders, lists extensions, and starts with every item selected. Untick anything you want to leave alone.
+
+![Illustrative M7Scan interface workflow using sample labels: choose a fork, replace the product name, review the matches, and export](assets/repo-fork-rebrand-workflow.png)
+
+## Choose what changes
+
+**All Modify** searches every checked item, including file names, folder names, links, and supported archive contents. Use **Custom** when you need tighter control: include or exclude folders and extensions, skip names or file contents, choose how Git files are handled, and protect HTTP, HTTPS, or other supported links.
+
+Before writing anything, M7Scan shows matches and skipped files. From there, export a separate folder with the same name as the source, or use **Apply in Same Folder**. In-place apply writes only files whose contents changed and keeps the originals in a recovery folder so the last apply can be restored.
+
+## What M7Scan can edit
+
+- Text files in UTF-8, UTF-16, and supported printable single-byte encodings
+- Text inside ZIP, TAR, TAR.GZ, TGZ, and GZIP files
+- Text in Word, Excel, and PowerPoint Open XML files (`.docx`, `.xlsx`, `.pptx`)
+- File and folder names
+- Literal text, with optional case-sensitive matching and ordered replacement rules
+
+DLL, EXE, media, PDF, encrypted archives, old binary Office files, and unsupported encodings are skipped. M7Scan does not patch compiled binaries. A readable string inside a DLL is not enough to safely rewrite it; changing arbitrary bytes can damage the file or invalidate its signature.
+
+The default per-file limit is 128 MiB; the scanner caps it at 512 MiB. Archive inputs and expanded entries are limited to 64 MiB. Symlinks and Windows reparse points are not followed. Git internals are skipped by default, and can be included from Custom options.
+
+M7Scan matches literal text; it does not parse programming languages. Review the preview and run the project’s own build or checks after changing source code or configuration.
+
+## Get M7Scan
+
+Prebuilt Windows downloads and SHA-256 checksums will be listed on [GitHub Releases](https://github.com/aamir-dev7/M7Scan/releases) when a release is published. Until then, build M7Scan from source using the commands below. Preview builds are unsigned, so Windows may show a publisher warning; check the release checksum before running a downloaded file.
+
+## Build from source
+
+Install the stable Rust MSVC toolchain and Windows SDK, then run these commands in PowerShell:
+
+```powershell
+cargo build --release --locked --target x86_64-pc-windows-msvc
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo test --locked --target x86_64-pc-windows-msvc
+```
+
+For 32-bit x86 or ARM64 builds, replace `x86_64-pc-windows-msvc` with `i686-pc-windows-msvc` or `aarch64-pc-windows-msvc`.
+
+## Privacy
+
+Files stay on your PC. Scanning, preview, replacement, and export run locally; M7Scan does not upload file contents, visit links it finds, or require an account.
+
+## Contributing
+
+Bug reports and focused changes are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. For a security issue, see [SECURITY.md](SECURITY.md).
+
+## License
+
+M7Scan is available under the [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE), at your option.

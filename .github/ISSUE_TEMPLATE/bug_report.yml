@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a reproducible problem in M7Scan
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: M7Scan version
+      placeholder: 0.1.0 or release tag
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Windows architecture
+      options:
+        - x64
+        - x86
+        - ARM64
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Windows version
+      description: Include the Windows edition and build number.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Add a sample folder...
+        2. Enter Find and Replace...
+        3. Run Preview Changes...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual result
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed private files, credentials, and personal data from this report.
+          required: true

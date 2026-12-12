@@ -1,0 +1,31 @@
+[package]
+name = "m7scan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Windows bulk find and replace with preview, export, and in-place recovery"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aamir-dev7/M7Scan"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "default_fonts", "system_fonts", "wgpu"] }
+ignore = "0.4.35"
+globset = "0.4.22"
+rfd = "0.17.2"
+rayon = "1.11"
+crossbeam-channel = "0.5"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tar = { version = "0.4.46", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
