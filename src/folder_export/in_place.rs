@@ -35,6 +35,21 @@ pub fn restore_in_same_folder(recovery: &Path) -> Result<usize, String> {
         validate_recovery_path(&step.to, &recovery, &source_root)?;
     }
 
+    // If a Git rebrand ran during apply, move the newly created/rewritten .git aside before restoring.
+    let git_meta_path = recovery.join("git-recovery.json");
+    if git_meta_path.exists() {
+        let current_git = source_root.join(".git");
+        let saved_new_git = recovery.join("git-rebranded");
+        if current_git.exists() && !saved_new_git.exists() {
+            crate::git_rebrand::clear_readonly_recursive(&current_git);
+            if let Err(error) = rename_no_replace(&current_git, &saved_new_git) {
+                return Err(format!(
+                    "Could not move the rebranded .git folder aside for restore: {error}"
+                ));
+            }
+        }
+    }
+
     let mut restored = Vec::new();
     for step in steps.iter().rev() {
         let from = &step.to;
@@ -202,6 +217,33 @@ fn apply(
         .map_err(|error| cleanup_staging(&recovery, error))?;
     let (steps, stats) = staged;
     commit(root, &recovery, &steps, cancel)?;
+    let mut git_outcome = None;
+    if plan.git_config.mode != GitMode::LeaveUntouched {
+        let git_result = run_in_place_git(plan, root, &recovery, cancel);
+        match git_result {
+            Ok(outcome) => git_outcome = outcome,
+            Err(error) => {
+                // Roll back the git change and all file moves if Git rebrand failed.
+                let new_git = root.join(".git");
+                if new_git.exists() {
+                    let _ = crate::git_rebrand::clear_readonly_and_remove(&new_git);
+                }
+                for step in steps.iter().rev() {
+                    if let Err(rb) = rename_no_replace(&step.to, &step.from) {
+                        return Err(format!(
+                            "{error} Automatic rollback stopped at {}: {rb}. Backup: {}",
+                            step.from.display(),
+                            recovery.display()
+                        ));
+                    }
+                }
+                return Err(cleanup_staging(
+                    &recovery,
+                    format!("{error} All changes were rolled back."),
+                ));
+            }
+        }
+    }
     Ok(FolderExportResult {
         output_path: root.to_owned(),
         recovery_path: Some(recovery),
@@ -211,7 +253,45 @@ fn apply(
         renamed_paths: stats.renamed_paths,
         skipped_entries: 0,
         match_count: plan.match_count,
+        git_outcome,
     })
+}
+
+fn run_in_place_git(
+    plan: &FolderExportPlan,
+    root: &Path,
+    recovery: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<GitRebrandOutcome>, String> {
+    let meta_path = recovery.join("git-recovery.json");
+    let mode_label = serde_json::json!({ "mode": plan.git_config.mode });
+    fs::write(&meta_path, mode_label.to_string()).map_err(|e| e.to_string())?;
+    let original_git_backup = recovery.join("git-original");
+    if plan.git_config.mode == GitMode::RewriteHistory && original_git_backup.exists() {
+        // Restore a fresh working copy of original .git into root so fast-export reads original history.
+        copy_dir_recursive(&original_git_backup, &root.join(".git"))?;
+    }
+    git_rebrand::apply_git_rebrand(root, &plan.git_config, &plan.git_rules(), cancel)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("Could not copy {}: {e}", src_path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn prepare(
@@ -304,7 +384,13 @@ fn prepare(
         report_progress(&mut stats, sender, true);
     }
     steps.extend(rename_steps);
-    if steps.is_empty() {
+    if plan.git_config.mode != GitMode::LeaveUntouched {
+        let root_git = root.join(".git");
+        if root_git.exists() {
+            steps.push(MoveStep::new(root_git, recovery.join("git-original")));
+        }
+    }
+    if steps.is_empty() && plan.git_config.mode == GitMode::LeaveUntouched {
         return Err("No changes to apply in this folder.".to_owned());
     }
     let mut manifest =
@@ -359,12 +445,17 @@ fn commit(
     let result = (|| {
         for step in steps {
             check_cancelled(cancel)?;
-            if step.from.starts_with(root) {
+            let is_git_dir_move =
+                step.from.file_name() == Some(std::ffi::OsStr::new(".git")) && step.from.is_dir();
+            if step.from.starts_with(root) && !is_git_dir_move {
                 check_path(root, &step.from, false)?;
             }
             if step.to.starts_with(root) {
                 let parent = step.to.parent().ok_or("Missing destination parent.")?;
                 check_path(root, parent, true)?;
+            }
+            if is_git_dir_move {
+                crate::git_rebrand::clear_readonly_recursive(&step.from);
             }
             rename_no_replace(&step.from, &step.to).map_err(|err| {
                 format!(

@@ -1,8 +1,10 @@
+use crate::brand_rules;
 use crossbeam_channel::Sender;
 use flate2::{Compression, GzBuilder, GzHeader, bufread::MultiGzDecoder};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -11,7 +13,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -22,6 +24,41 @@ const BATCH_SIZE: usize = 384;
 const MAX_PREVIEW_EXAMPLES: usize = 40;
 const MAX_GZIP_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BINARY_PROBE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipCategory {
+    BinaryExecutable,
+    ImageOrAsset,
+    Document,
+    Archive,
+    Symlink,
+    TooLarge,
+    SignedOffice,
+    Encoding,
+    LicenseProtected,
+    PermissionOrIo,
+    Other,
+}
+
+impl SkipCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BinaryExecutable => "Binary / Executable",
+            Self::ImageOrAsset => "Image / Icon / Media",
+            Self::Document => "Document / PDF",
+            Self::Archive => "Archive",
+            Self::Symlink => "Symlink / Reparse point",
+            Self::TooLarge => "Exceeds size limit",
+            Self::SignedOffice => "Signed Office file",
+            Self::Encoding => "Encoding / Binary content",
+            Self::LicenseProtected => "Protected license file",
+            Self::PermissionOrIo => "Read / Permission error",
+            Self::Other => "Other",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ScanProgress {
@@ -37,6 +74,8 @@ pub struct PreviewExample {
     pub before: String,
     pub after: String,
     pub occurrences: usize,
+    pub matched_terms: Vec<String>,
+    pub replacement_terms: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +90,9 @@ pub struct MatchedFile {
 pub struct SkippedRecord {
     pub path: String,
     pub reason: String,
+    pub category: SkipCategory,
+    pub contains_find_term: bool,
+    pub is_branding_asset: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -81,9 +123,13 @@ pub struct ScanOptions {
     pub find: String,
     pub replace: String,
     pub case_sensitive: bool,
+    pub preserve_case: bool,
+    pub whole_word: bool,
     pub include_urls: bool,
     pub skip_git: bool,
     pub respect_ignore: bool,
+    pub protect_license_files: bool,
+    pub detect_binary_leftovers: bool,
     pub max_file_size_mib: u64,
     pub include_folders: Vec<String>,
     pub exclude_folders: Vec<String>,
@@ -116,6 +162,7 @@ impl LinkProtection {
     };
     fn protects(self, prefix: &str) -> bool {
         match prefix {
+            "" => false,
             "http://" => self.http,
             "https://" => self.https,
             _ => self.other,
@@ -126,12 +173,29 @@ impl LinkProtection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct MatchPolicy {
+    case_sensitive: bool,
+    preserve_case: bool,
+    whole_word: bool,
+    links: LinkProtection,
+}
+
 impl ScanOptions {
     fn links(&self) -> LinkProtection {
         if self.include_urls {
             self.protected_links
         } else {
             LinkProtection::ALL
+        }
+    }
+
+    fn policy(&self) -> MatchPolicy {
+        MatchPolicy {
+            case_sensitive: self.case_sensitive,
+            preserve_case: self.preserve_case,
+            whole_word: self.whole_word,
+            links: self.links(),
         }
     }
 
@@ -257,6 +321,18 @@ pub fn scan_inputs(
         if root.is_file() {
             let metadata = fs::metadata(root)
                 .map_err(|error| format!("Could not inspect {}: {error}", root.display()))?;
+            if options.protect_license_files && is_license_file(root) {
+                skipped_count = skipped_count.saturating_add(1);
+                push_skip(
+                    &mut skipped_examples,
+                    root.display().to_string(),
+                    "License/attribution file protected from modification".to_owned(),
+                    SkipCategory::LicenseProtected,
+                    false,
+                    false,
+                );
+                continue;
+            }
             let relative_path = root.file_name().map(PathBuf::from).unwrap_or_default();
             let path_hits = name_change(relative_path.file_name().unwrap_or_default(), &options).1;
             path_match_count = path_match_count.saturating_add(path_hits);
@@ -315,6 +391,8 @@ pub fn scan_inputs(
         let skip_git = options.skip_git;
         let respect_ignore = options.respect_ignore;
         let excluded_for_walk = Arc::clone(&excluded);
+        let filter_skips = Arc::new(Mutex::new(Vec::<SkippedRecord>::new()));
+        let filter_skips_clone = Arc::clone(&filter_skips);
         let mut builder = WalkBuilder::new(root);
         builder
             .hidden(false)
@@ -330,10 +408,28 @@ pub fn scan_inputs(
                     return false;
                 }
                 if fs::symlink_metadata(entry.path()).is_ok_and(|meta| is_reparse_point(&meta)) {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(&root_for_filter)
+                        .unwrap_or(entry.path());
+                    if let Ok(mut list) = filter_skips_clone.lock() {
+                        list.push(SkippedRecord {
+                            path: rel.display().to_string(),
+                            reason: "Symbolic link or Windows reparse point skipped for safety"
+                                .to_owned(),
+                            category: SkipCategory::Symlink,
+                            contains_find_term: false,
+                            is_branding_asset: false,
+                        });
+                    }
                     return false;
                 }
                 let name = entry.file_name();
-                if name == OsStr::new(".m7scan_undo") || (skip_git && name == OsStr::new(".git")) {
+                let name_lossy = name.to_string_lossy();
+                if name == OsStr::new(".m7scan_undo")
+                    || name_lossy.starts_with(".m7scan-recovery-")
+                    || (skip_git && name == OsStr::new(".git"))
+                {
                     return false;
                 }
                 if entry.path() == root_for_filter {
@@ -370,6 +466,9 @@ pub fn scan_inputs(
                         &mut skipped_examples,
                         format!("{}", root.display()),
                         format!("Could not read a folder entry: {error}"),
+                        SkipCategory::PermissionOrIo,
+                        false,
+                        false,
                     );
                     continue;
                 }
@@ -387,16 +486,34 @@ pub fn scan_inputs(
                         &mut skipped_examples,
                         relative.display().to_string(),
                         error.to_string(),
+                        SkipCategory::PermissionOrIo,
+                        false,
+                        false,
                     );
                     continue;
                 }
             };
-            if metadata.file_type().is_symlink() {
+            if is_reparse_point(&metadata) {
                 skipped_count = skipped_count.saturating_add(1);
                 push_skip(
                     &mut skipped_examples,
                     relative.display().to_string(),
-                    "Symbolic link skipped for safety".to_owned(),
+                    "Symbolic link or Windows reparse point skipped for safety".to_owned(),
+                    SkipCategory::Symlink,
+                    false,
+                    false,
+                );
+                continue;
+            }
+            if metadata.is_file() && options.protect_license_files && is_license_file(path) {
+                skipped_count = skipped_count.saturating_add(1);
+                push_skip(
+                    &mut skipped_examples,
+                    relative.display().to_string(),
+                    "License/attribution file protected from modification".to_owned(),
+                    SkipCategory::LicenseProtected,
+                    false,
+                    false,
                 );
                 continue;
             }
@@ -479,6 +596,10 @@ pub fn scan_inputs(
                 );
             }
             accumulate_skips(&mut skipped_examples, &mut skipped_count, skips);
+        }
+        if let Ok(mut recorded) = filter_skips.lock() {
+            let drained = std::mem::take(&mut *recorded);
+            accumulate_skips(&mut skipped_examples, &mut skipped_count, drained);
         }
         report_progress(
             &sender,
@@ -629,33 +750,58 @@ fn scan_file(
     folder_rules: &FolderRules,
 ) -> FileScan {
     let display = candidate.full_path.display().to_string();
+    let branding_asset = is_branding_asset_path(&candidate.full_path, options);
     if candidate.size > max_file_size {
-        return FileScan::skipped(
+        return FileScan::skipped_categorized(
+            &candidate.full_path,
             display,
             format!(
                 "File is larger than the {mib} MiB scan limit",
                 mib = max_file_size / (1024 * 1024)
             ),
+            SkipCategory::TooLarge,
+            false,
+            branding_asset,
         );
     }
     let metadata = match fs::symlink_metadata(&candidate.full_path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
+        Ok(metadata) if metadata.is_file() && !is_reparse_point(&metadata) => metadata,
         _ => {
-            return FileScan::skipped(display, "File changed type or could not be read".to_owned());
+            return FileScan::skipped_categorized(
+                &candidate.full_path,
+                display,
+                "File changed type or could not be read".to_owned(),
+                SkipCategory::PermissionOrIo,
+                false,
+                branding_asset,
+            );
         }
     };
     let resolved = match candidate.full_path.canonicalize() {
         Ok(resolved) if resolved.starts_with(&candidate.root) => resolved,
         _ => {
-            return FileScan::skipped(
+            return FileScan::skipped_categorized(
+                &candidate.full_path,
                 display,
                 "Path now resolves outside its selected folder".to_owned(),
+                SkipCategory::Symlink,
+                false,
+                branding_asset,
             );
         }
     };
     let mut file = match crate::folder_export::open_source_file(&resolved) {
         Ok(file) => file,
-        Err(_) => return FileScan::skipped(display, "File could not be opened".to_owned()),
+        Err(_) => {
+            return FileScan::skipped_categorized(
+                &candidate.full_path,
+                display,
+                "File could not be opened".to_owned(),
+                SkipCategory::PermissionOrIo,
+                false,
+                branding_asset,
+            );
+        }
     };
     let is_supported_container = is_ooxml(&candidate.full_path)
         || is_gzip(&candidate.full_path)
@@ -664,14 +810,40 @@ fn scan_file(
     let mut prefix = vec![0u8; 8192.min(max_file_size as usize)];
     let prefix_len = match file.read(&mut prefix) {
         Ok(length) => length,
-        Err(_) => return FileScan::skipped(display, "File could not be read".to_owned()),
+        Err(_) => {
+            return FileScan::skipped_categorized(
+                &candidate.full_path,
+                display,
+                "File could not be read".to_owned(),
+                SkipCategory::PermissionOrIo,
+                false,
+                branding_asset,
+            );
+        }
     };
     prefix.truncate(prefix_len);
     if !is_supported_container && !looks_like_text(&prefix) {
+        let mut contains_find_term = false;
+        if options.detect_binary_leftovers {
+            let mut probe = prefix.clone();
+            let remain = MAX_BINARY_PROBE_BYTES.saturating_sub(prefix_len as u64);
+            let _ = file.take(remain).read_to_end(&mut probe);
+            contains_find_term = binary_contains_any_term(&probe, options);
+        }
+        let reason = if contains_find_term {
+            "Binary or unsupported encoding; read-only scan found matching text inside (left unchanged)"
+                .to_owned()
+        } else {
+            "Binary or unsupported text encoding; copied unchanged".to_owned()
+        };
+        let category = classify_skip_category(&candidate.full_path, &reason);
         return FileScan {
             skipped: Some(SkippedRecord {
                 path: display,
-                reason: "Binary or unsupported text encoding; copied unchanged".to_owned(),
+                reason,
+                category,
+                contains_find_term,
+                is_branding_asset: branding_asset,
             }),
             bytes_read: prefix_len as u64,
             ..FileScan::empty()
@@ -686,10 +858,24 @@ fn scan_file(
         )
         .read_to_end(&mut bytes);
     if read_result.is_err() {
-        return FileScan::skipped(display, "File could not be read completely".to_owned());
+        return FileScan::skipped_categorized(
+            &candidate.full_path,
+            display,
+            "File could not be read completely".to_owned(),
+            SkipCategory::PermissionOrIo,
+            false,
+            branding_asset,
+        );
     }
     if bytes.len() as u64 > max_file_size {
-        return FileScan::skipped(display, "File grew beyond the scan limit".to_owned());
+        return FileScan::skipped_categorized(
+            &candidate.full_path,
+            display,
+            "File grew beyond the scan limit".to_owned(),
+            SkipCategory::TooLarge,
+            false,
+            branding_asset,
+        );
     }
     let extension = extension_name(&candidate.full_path);
     if (!candidate.root.is_file() && !folder_rules.allows(&candidate.relative_path, false))
@@ -719,14 +905,26 @@ fn scan_file(
                 scanned: true,
             }
         }
-        Err(reason) => FileScan {
-            skipped: Some(SkippedRecord {
-                path: display,
-                reason,
-            }),
-            bytes_read: bytes.len() as u64,
-            ..FileScan::empty()
-        },
+        Err(reason) => {
+            let category = classify_skip_category(&candidate.full_path, &reason);
+            let contains_find_term = options.detect_binary_leftovers
+                && !is_supported_container
+                && binary_contains_any_term(
+                    &bytes[..bytes.len().min(MAX_BINARY_PROBE_BYTES as usize)],
+                    options,
+                );
+            FileScan {
+                skipped: Some(SkippedRecord {
+                    path: display,
+                    reason,
+                    category,
+                    contains_find_term,
+                    is_branding_asset: branding_asset,
+                }),
+                bytes_read: bytes.len() as u64,
+                ..FileScan::empty()
+            }
+        }
     }
 }
 
@@ -741,9 +939,22 @@ impl FileScan {
         }
     }
 
-    fn skipped(path: String, reason: String) -> Self {
+    fn skipped_categorized(
+        _path: &Path,
+        display: String,
+        reason: String,
+        category: SkipCategory,
+        contains_find_term: bool,
+        is_branding_asset: bool,
+    ) -> Self {
         Self {
-            skipped: Some(SkippedRecord { path, reason }),
+            skipped: Some(SkippedRecord {
+                path: display,
+                reason,
+                category,
+                contains_find_term,
+                is_branding_asset,
+            }),
             ..Self::empty()
         }
     }
@@ -755,16 +966,19 @@ fn preview_example(
     options: &ScanOptions,
     _occurrences: usize,
 ) -> Option<PreviewExample> {
-    if is_archive(path) || (is_ooxml(path) && !options.additional_rules.is_empty()) {
-        return None;
+    if is_archive(path) {
+        return archive_preview(path, bytes, options);
     }
     if is_ooxml(path) {
-        let (before, after, line_count) = office_preview(bytes, options)?;
+        let (before, after, line_count, matched_terms, replacement_terms) =
+            office_preview(bytes, options)?;
         return Some(PreviewExample {
             path: path.display().to_string(),
             before: shorten(&xml_unescape_basic(&before), 220),
             after: shorten(&xml_unescape_basic(&after), 220),
             occurrences: line_count,
+            matched_terms,
+            replacement_terms,
         });
     }
     let expanded;
@@ -775,35 +989,121 @@ fn preview_example(
         bytes
     };
     let (text, _) = decode_text(text_bytes).ok()?;
-    let (before, after, count) = text.lines().find_map(|line| {
-        let mut output = line.to_owned();
-        let mut count = 0;
-        for (find, replace) in options.rules() {
-            let (next, found) = replace_line(
-                &output,
-                find,
-                replace,
-                options.case_sensitive,
-                options.links(),
-            );
-            output = next;
-            count += found;
-        }
-        (count > 0).then_some((line, output, count))
-    })?;
+    let (before, after, count, matched_terms, replacement_terms) =
+        find_line_preview(&text, options)?;
     Some(PreviewExample {
         path: path.display().to_string(),
-        before: shorten(before, 220),
+        before: shorten(&before, 220),
         after: shorten(&after, 220),
         occurrences: count,
+        matched_terms,
+        replacement_terms,
     })
 }
 
-fn office_preview(bytes: &[u8], options: &ScanOptions) -> Option<(String, String, usize)> {
+type PreviewMatch = (String, String, usize, Vec<String>, Vec<String>);
+
+fn find_line_preview(text: &str, options: &ScanOptions) -> Option<PreviewMatch> {
+    let policy = options.policy();
+    text.lines().find_map(|line| {
+        let mut output = line.to_owned();
+        let mut count = 0;
+        let mut matched_terms = Vec::new();
+        let mut replacement_terms = Vec::new();
+        for (find, replace) in options.rules() {
+            let (next, found, m_terms, r_terms) =
+                replace_line_detailed(&output, find, replace, policy);
+            output = next;
+            count += found;
+            matched_terms.extend(m_terms);
+            replacement_terms.extend(r_terms);
+        }
+        (count > 0).then_some((
+            line.to_owned(),
+            output,
+            count,
+            matched_terms,
+            replacement_terms,
+        ))
+    })
+}
+
+fn archive_preview(path: &Path, bytes: &[u8], options: &ScanOptions) -> Option<PreviewExample> {
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let probe = |entry_name: &str, payload: &[u8]| -> Option<PreviewExample> {
+        let (text, _) = decode_text(payload).ok()?;
+        let (before, after, count, matched_terms, replacement_terms) =
+            find_line_preview(&text, options)?;
+        Some(PreviewExample {
+            path: format!("{} :: {}", path.display(), entry_name),
+            before: shorten(&before, 220),
+            after: shorten(&after, 220),
+            occurrences: count,
+            matched_terms,
+            replacement_terms,
+        })
+    };
+    if name.ends_with(".zip") {
+        let mut archive = open_checked_zip(std::io::Cursor::new(bytes)).ok()?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).ok()?;
+            if entry.encrypted() || entry.is_symlink() || !entry.is_file() {
+                continue;
+            }
+            let entry_name = entry.name().ok()?.into_owned();
+            let mut payload = Vec::new();
+            if read_zip_payload(&mut entry, &mut payload).is_ok()
+                && let Some(example) = probe(&entry_name, &payload)
+            {
+                return Some(example);
+            }
+        }
+        return None;
+    }
+    let tar_owned;
+    let tar_bytes = if name.ends_with(".tar") {
+        bytes
+    } else {
+        tar_owned = expand_gzip(bytes).ok()?.0;
+        &tar_owned
+    };
+    let mut archive = tar::Archive::new(tar_bytes);
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let entry_name = entry.path().ok()?.display().to_string();
+        let mut payload = Vec::new();
+        if (&mut entry)
+            .take(MAX_ARCHIVE_BYTES + 1)
+            .read_to_end(&mut payload)
+            .is_ok()
+            && payload.len() as u64 <= MAX_ARCHIVE_BYTES
+            && let Some(example) = probe(&entry_name, &payload)
+        {
+            return Some(example);
+        }
+    }
+    None
+}
+
+fn office_preview(bytes: &[u8], options: &ScanOptions) -> Option<PreviewMatch> {
     use std::io::Cursor;
+    let policy = options.policy();
     let mut archive = open_checked_zip(Cursor::new(bytes)).ok()?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).ok()?;
+        if entry.encrypted() || entry.is_symlink() || entry.enclosed_name().is_none() {
+            continue;
+        }
         let name = entry.name().ok()?.to_ascii_lowercase();
         if !(name.ends_with(".xml") || name.ends_with(".rels")) {
             continue;
@@ -817,45 +1117,62 @@ fn office_preview(bytes: &[u8], options: &ScanOptions) -> Option<(String, String
         while let Some(relative_start) = xml[cursor..].find('<') {
             let start = cursor + relative_start;
             let before = &xml[cursor..start];
-            let (after, count) = replace_xml_text(
-                before,
-                &options.find,
-                &options.replace,
-                options.case_sensitive,
-                options.links(),
-            );
+            let (after, count, m_terms, r_terms) = apply_xml_text_rules(before, options, policy);
             if count > 0 {
-                return Some((before.to_owned(), after, count));
+                return Some((before.to_owned(), after, count, m_terms, r_terms));
             }
             let end = start + xml_tag_end(&xml[start..])?;
-            if options.links() != LinkProtection::ALL {
+            if policy.links != LinkProtection::ALL {
                 let tag = &xml[start..end];
-                let (after, count) = replace_link_attributes(
-                    tag,
-                    &options.find,
-                    &options.replace,
-                    options.case_sensitive,
-                    options.links(),
-                );
-                if count > 0 {
-                    return Some((tag.to_owned(), after, count));
+                let mut cur_tag = tag.to_owned();
+                let mut total = 0usize;
+                let mut m_all = Vec::new();
+                let mut r_all = Vec::new();
+                for (find, replace) in options.rules() {
+                    let (next, hits) = replace_link_attributes(&cur_tag, find, replace, policy);
+                    if hits > 0 {
+                        m_all.push(find.to_owned());
+                        r_all.push(replace.to_owned());
+                        cur_tag = next;
+                        total += hits;
+                    }
+                }
+                if total > 0 {
+                    return Some((tag.to_owned(), cur_tag, total, m_all, r_all));
                 }
             }
             cursor = end;
         }
         let before = &xml[cursor..];
-        let (after, count) = replace_xml_text(
-            before,
-            &options.find,
-            &options.replace,
-            options.case_sensitive,
-            options.links(),
-        );
+        let (after, count, m_terms, r_terms) = apply_xml_text_rules(before, options, policy);
         if count > 0 {
-            return Some((before.to_owned(), after, count));
+            return Some((before.to_owned(), after, count, m_terms, r_terms));
         }
     }
     None
+}
+
+fn apply_xml_text_rules(
+    text: &str,
+    options: &ScanOptions,
+    policy: MatchPolicy,
+) -> (String, usize, Vec<String>, Vec<String>) {
+    let mut current = text.to_owned();
+    let mut count = 0usize;
+    let mut m_all = Vec::new();
+    let mut r_all = Vec::new();
+    for (find, replace) in options.rules() {
+        let escaped = xml_escape_text(replace);
+        let (next, hits, m_terms, r_terms) =
+            replace_line_detailed(&current, find, &escaped, policy);
+        if hits > 0 {
+            current = next;
+            count += hits;
+            m_all.extend(m_terms);
+            r_all.extend(r_terms);
+        }
+    }
+    (current, count, m_all, r_all)
 }
 
 fn xml_unescape_basic(text: &str) -> String {
@@ -1010,25 +1327,23 @@ fn replace_file_bytes(
     bytes: &[u8],
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    include_urls: LinkProtection,
+    policy: MatchPolicy,
 ) -> Result<(Vec<u8>, usize), String> {
     if is_ooxml(path) {
-        return replace_ooxml(bytes, find, replace, case_sensitive, include_urls);
+        return replace_ooxml(bytes, find, replace, policy);
     }
     if is_archive(path) {
-        return replace_archive(path, bytes, find, replace, case_sensitive, include_urls);
+        return replace_archive(path, bytes, find, replace, policy);
     }
     if is_gzip(path) {
         let (expanded, header) = read_gzip_text(path, bytes)?;
-        let (replaced, count) =
-            replace_content_bytes(&expanded, find, replace, case_sensitive, include_urls)?;
+        let (replaced, count) = replace_content_bytes(&expanded, find, replace, policy)?;
         if count == 0 {
             return Ok((bytes.to_vec(), 0));
         }
         return Ok((write_gzip_text(&replaced, &header)?, count));
     }
-    replace_content_bytes(bytes, find, replace, case_sensitive, include_urls)
+    replace_content_bytes(bytes, find, replace, policy)
 }
 
 pub fn apply_file_rules(
@@ -1038,15 +1353,9 @@ pub fn apply_file_rules(
 ) -> Result<(Vec<u8>, usize), String> {
     let mut current = std::borrow::Cow::Borrowed(bytes);
     let mut count = 0;
+    let policy = options.policy();
     for (find, replace) in options.rules() {
-        let (changed, found) = replace_file_bytes(
-            path,
-            &current,
-            find,
-            replace,
-            options.case_sensitive,
-            options.links(),
-        )?;
+        let (changed, found) = replace_file_bytes(path, &current, find, replace, policy)?;
         if found != 0 {
             current = std::borrow::Cow::Owned(changed);
         }
@@ -1062,8 +1371,7 @@ fn file_match_count(path: &Path, bytes: &[u8], options: &ScanOptions) -> Result<
             bytes,
             &options.find,
             &options.replace,
-            options.case_sensitive,
-            options.links(),
+            options.policy(),
         )
     } else {
         apply_file_rules(path, bytes, options).map(|(_, count)| count)
@@ -1075,15 +1383,13 @@ fn count_file_matches(
     bytes: &[u8],
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    include_urls: LinkProtection,
+    policy: MatchPolicy,
 ) -> Result<usize, String> {
     if is_ooxml(path) {
-        return count_ooxml(bytes, find, case_sensitive, include_urls);
+        return count_ooxml(bytes, find, policy);
     }
     if is_archive(path) {
-        return replace_archive(path, bytes, find, replace, case_sensitive, include_urls)
-            .map(|(_, count)| count);
+        return count_archive_matches(path, bytes, find, replace, policy);
     }
     let expanded;
     let text_bytes = if is_gzip(path) {
@@ -1095,7 +1401,7 @@ fn count_file_matches(
     let (text, encoding) = decode_text(text_bytes)?;
     let count: usize = text
         .lines()
-        .map(|line| count_line(line, find, case_sensitive, include_urls))
+        .map(|line| count_line(line, find, policy))
         .sum();
     if count > 0
         && matches!(encoding, TextEncoding::SingleByte)
@@ -1105,6 +1411,103 @@ fn count_file_matches(
             "Unidentified single-byte encoding supports ASCII find and replace only; copied unchanged"
                 .to_owned(),
         );
+    }
+    Ok(count)
+}
+
+fn count_archive_matches(
+    path: &Path,
+    bytes: &[u8],
+    find: &str,
+    replace: &str,
+    policy: MatchPolicy,
+) -> Result<usize, String> {
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err("Archive exceeds the 64 MiB compressed scan limit".into());
+    }
+    let count_payload = |payload: &[u8]| -> usize {
+        let Ok((text, encoding)) = decode_text(payload) else {
+            return 0;
+        };
+        if matches!(encoding, TextEncoding::SingleByte) && (!find.is_ascii() || !replace.is_ascii())
+        {
+            return 0;
+        }
+        text.lines()
+            .map(|line| count_line(line, find, policy))
+            .sum()
+    };
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        let mut archive = open_checked_zip(std::io::Cursor::new(bytes))
+            .map_err(|e| format!("ZIP skipped: {e}"))?;
+        let mut total_bytes = 0u64;
+        let mut count = 0usize;
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|e| format!("ZIP skipped: {e}"))?;
+            if entry.encrypted() || entry.is_symlink() || entry.enclosed_name().is_none() {
+                return Err("ZIP skipped: encrypted, linked, or unsafe entry".into());
+            }
+            total_bytes = total_bytes.saturating_add(entry.size());
+            if total_bytes > MAX_ARCHIVE_BYTES {
+                return Err("ZIP skipped: entries expand beyond 64 MiB".into());
+            }
+            if entry.is_file() {
+                let mut payload = Vec::new();
+                read_zip_payload(&mut entry, &mut payload)
+                    .map_err(|e| format!("ZIP skipped: {e}"))?;
+                count = count.saturating_add(count_payload(&payload));
+            }
+        }
+        return Ok(count);
+    }
+    let tar_owned;
+    let tar_bytes = if name.ends_with(".tar") {
+        bytes
+    } else {
+        tar_owned = expand_gzip(bytes)?.0;
+        &tar_owned
+    };
+    let mut archive = tar::Archive::new(tar_bytes);
+    let mut count = 0usize;
+    for entry in archive.entries().map_err(|e| format!("TAR skipped: {e}"))? {
+        let mut entry = entry.map_err(|e| format!("TAR skipped: {e}"))?;
+        let entry_path = entry
+            .path()
+            .map_err(|e| format!("TAR skipped: {e}"))?
+            .into_owned();
+        if entry_path.components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err("TAR skipped: unsafe entry path".into());
+        }
+        let header = entry.header();
+        if !(header.entry_type().is_file() || header.entry_type().is_dir())
+            || entry
+                .pax_extensions()
+                .map_err(|e| format!("TAR skipped: {e}"))?
+                .is_some()
+        {
+            return Err("TAR skipped: TAR contains a link, special entry, or PAX metadata".into());
+        }
+        let mut payload = Vec::new();
+        (&mut entry)
+            .take(MAX_ARCHIVE_BYTES + 1)
+            .read_to_end(&mut payload)
+            .map_err(|e| format!("TAR skipped: {e}"))?;
+        if payload.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err("TAR skipped: entry expands beyond 64 MiB".into());
+        }
+        count = count.saturating_add(count_payload(&payload));
     }
     Ok(count)
 }
@@ -1132,14 +1535,13 @@ fn replace_archive(
     bytes: &[u8],
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    links: LinkProtection,
+    policy: MatchPolicy,
 ) -> Result<(Vec<u8>, usize), String> {
     if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err("Archive exceeds the 64 MiB compressed scan limit".into());
     }
     let edit = |payload: &[u8]| {
-        replace_content_bytes(payload, find, replace, case_sensitive, links)
+        replace_content_bytes(payload, find, replace, policy)
             .ok()
             .filter(|(_, count)| *count > 0)
     };
@@ -1338,49 +1740,42 @@ fn write_gzip_text(bytes: &[u8], header: &GzHeader) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("Could not recompress gzip: {error}"))
 }
 
-fn count_line(line: &str, find: &str, case_sensitive: bool, protect_urls: LinkProtection) -> usize {
-    if find.is_empty() || find.len() > line.len() {
+fn count_line(line: &str, find: &str, policy: MatchPolicy) -> usize {
+    if find.is_empty() || line.is_empty() {
         return 0;
     }
     let mut search_at = 0usize;
     let mut count = 0usize;
     let mut url_ranges = None;
-    while search_at + find.len() <= line.len() {
-        let Some(relative) = find_bytes(
-            &line.as_bytes()[search_at..],
-            find.as_bytes(),
-            case_sensitive,
-        ) else {
+    while search_at < line.len() {
+        let Some((rel_s, rel_e)) =
+            brand_rules::find_next_match(&line[search_at..], find, policy.case_sensitive)
+        else {
             break;
         };
-        let start = search_at + relative;
-        let end = start + find.len();
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            search_at = start + 1;
+        let start = search_at + rel_s;
+        let end = search_at + rel_e;
+        if policy.whole_word && !brand_rules::is_word_boundary_match(line, start, end) {
+            search_at = end.max(start + 1);
             continue;
         }
-        if protect_urls.any()
+        if policy.links.any()
             && intersects_url(
-                url_ranges.get_or_insert_with(|| url_ranges_in(line, protect_urls)),
+                url_ranges.get_or_insert_with(|| url_ranges_in(line, policy.links)),
                 start,
                 end,
             )
         {
-            search_at = end;
+            search_at = end.max(start + 1);
             continue;
         }
         count += 1;
-        search_at = end;
+        search_at = end.max(start + 1);
     }
     count
 }
 
-fn count_ooxml(
-    bytes: &[u8],
-    find: &str,
-    case_sensitive: bool,
-    include_urls: LinkProtection,
-) -> Result<usize, String> {
+fn count_ooxml(bytes: &[u8], find: &str, policy: MatchPolicy) -> Result<usize, String> {
     use std::io::Cursor;
     if bytes.len() > 128 * 1024 * 1024 {
         return Err("Office package is larger than 128 MiB; copied unchanged".to_owned());
@@ -1394,6 +1789,9 @@ fn count_ooxml(
         let mut entry = archive
             .by_index(index)
             .map_err(|_| "Could not read an Office package entry".to_owned())?;
+        if entry.encrypted() || entry.is_symlink() || entry.enclosed_name().is_none() {
+            return Err("Office package contains an encrypted, linked, or unsafe entry".to_owned());
+        }
         let name = entry
             .name()
             .map_err(|e| e.to_string())?
@@ -1414,8 +1812,7 @@ fn count_ooxml(
         read_zip_payload(&mut entry, &mut content)
             .map_err(|e| format!("Could not read Office entry {name}: {e}"))?;
         if let Ok(xml) = String::from_utf8(content) {
-            occurrences =
-                occurrences.saturating_add(count_xml(&xml, find, case_sensitive, include_urls));
+            occurrences = occurrences.saturating_add(count_xml(&xml, find, policy));
         }
     }
     if signed_package && occurrences > 0 {
@@ -1424,42 +1821,30 @@ fn count_ooxml(
     Ok(occurrences)
 }
 
-fn count_xml(xml: &str, find: &str, case_sensitive: bool, include_urls: LinkProtection) -> usize {
+fn count_xml(xml: &str, find: &str, policy: MatchPolicy) -> usize {
     let mut cursor = 0usize;
     let mut count = 0usize;
     while let Some(relative_start) = xml[cursor..].find('<') {
         let start = cursor + relative_start;
-        count = count.saturating_add(count_line(
-            &xml[cursor..start],
-            find,
-            case_sensitive,
-            include_urls,
-        ));
+        count = count.saturating_add(count_line(&xml[cursor..start], find, policy));
         let Some(tag_length) = xml_tag_end(&xml[start..]) else {
             return count;
         };
         let end = start + tag_length;
-        if include_urls != LinkProtection::ALL {
-            count = count.saturating_add(
-                replace_link_attributes(&xml[start..end], find, "", case_sensitive, include_urls).1,
-            );
+        if policy.links != LinkProtection::ALL {
+            count =
+                count.saturating_add(replace_link_attributes(&xml[start..end], find, "", policy).1);
         }
         cursor = end;
     }
-    count.saturating_add(count_line(
-        &xml[cursor..],
-        find,
-        case_sensitive,
-        include_urls,
-    ))
+    count.saturating_add(count_line(&xml[cursor..], find, policy))
 }
 
 fn replace_content_bytes(
     bytes: &[u8],
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    protect_urls: LinkProtection,
+    policy: MatchPolicy,
 ) -> Result<(Vec<u8>, usize), String> {
     let (text, encoding) = decode_text(bytes)?;
     if matches!(encoding, TextEncoding::SingleByte) && (!find.is_ascii() || !replace.is_ascii()) {
@@ -1479,7 +1864,7 @@ fn replace_content_bytes(
         } else {
             (chunk, "")
         };
-        let (replaced, count) = replace_line(line, find, replace, case_sensitive, protect_urls);
+        let (replaced, count) = replace_line(line, find, replace, policy);
         output.push_str(&replaced);
         output.push_str(ending);
         occurrences = occurrences.saturating_add(count);
@@ -1528,69 +1913,74 @@ fn encode_text(text: &str, encoding: TextEncoding) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
-fn replace_line(
+fn replace_line(line: &str, find: &str, replace: &str, policy: MatchPolicy) -> (String, usize) {
+    let (output, count, _, _) = replace_line_detailed(line, find, replace, policy);
+    (output, count)
+}
+
+fn replace_line_detailed(
     line: &str,
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    protect_urls: LinkProtection,
-) -> (String, usize) {
-    if find.is_empty() {
-        return (line.to_owned(), 0);
-    }
-    let bytes = line.as_bytes();
-    let needle = find.as_bytes();
-    if needle.len() > bytes.len() {
-        return (line.to_owned(), 0);
+    policy: MatchPolicy,
+) -> (String, usize, Vec<String>, Vec<String>) {
+    if find.is_empty() || line.is_empty() {
+        return (line.to_owned(), 0, Vec::new(), Vec::new());
     }
     let mut output = String::with_capacity(line.len());
     let (mut cursor, mut search_at, mut occurrences) = (0usize, 0usize, 0usize);
     let mut url_ranges = None;
-    while search_at + needle.len() <= bytes.len() {
-        let Some(relative) = find_bytes(&bytes[search_at..], needle, case_sensitive) else {
+    let mut matched_terms = Vec::new();
+    let mut replacement_terms = Vec::new();
+    while search_at < line.len() {
+        let Some((rel_s, rel_e)) =
+            brand_rules::find_next_match(&line[search_at..], find, policy.case_sensitive)
+        else {
             break;
         };
-        let start = search_at + relative;
-        let end = start + needle.len();
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            search_at = start + 1;
+        let start = search_at + rel_s;
+        let end = search_at + rel_e;
+        if policy.whole_word && !brand_rules::is_word_boundary_match(line, start, end) {
+            search_at = end.max(start + 1);
             continue;
         }
-        if protect_urls.any()
+        if policy.links.any()
             && intersects_url(
-                url_ranges.get_or_insert_with(|| url_ranges_in(line, protect_urls)),
+                url_ranges.get_or_insert_with(|| url_ranges_in(line, policy.links)),
                 start,
                 end,
             )
         {
-            search_at = end;
+            search_at = end.max(start + 1);
             continue;
         }
+        let matched = &line[start..end];
+        let actual_replace = if policy.preserve_case && !policy.case_sensitive {
+            brand_rules::apply_case_template(matched, replace)
+        } else {
+            replace.to_owned()
+        };
         output.push_str(&line[cursor..start]);
-        output.push_str(replace);
+        output.push_str(&actual_replace);
+        if matched_terms.len() < 8 {
+            if !matched_terms.iter().any(|t| t == matched) {
+                matched_terms.push(matched.to_owned());
+            }
+            if !actual_replace.is_empty() && !replacement_terms.iter().any(|t| t == &actual_replace)
+            {
+                replacement_terms.push(actual_replace);
+            }
+        }
         cursor = end;
-        search_at = end;
+        search_at = end.max(start + 1);
         occurrences += 1;
     }
     if occurrences == 0 {
-        (line.to_owned(), 0)
+        (line.to_owned(), 0, Vec::new(), Vec::new())
     } else {
         output.push_str(&line[cursor..]);
-        (output, occurrences)
+        (output, occurrences, matched_terms, replacement_terms)
     }
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> Option<usize> {
-    if haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|candidate| {
-        if !case_sensitive && needle.is_ascii() {
-            candidate.eq_ignore_ascii_case(needle)
-        } else {
-            candidate == needle
-        }
-    })
 }
 
 fn url_ranges_in(line: &str, policy: LinkProtection) -> Vec<Range<usize>> {
@@ -1690,19 +2080,22 @@ pub fn name_change(name: &OsStr, options: &ScanOptions) -> (OsString, usize) {
     if options.skip_names {
         return (name.to_os_string(), 0);
     }
+    if options.protect_license_files && is_license_file(Path::new(name)) {
+        return (name.to_os_string(), 0);
+    }
     let Some(name_text) = name.to_str() else {
         return (name.to_os_string(), 0);
     };
     let mut output = name_text.to_owned();
     let mut count = 0;
+    let policy = MatchPolicy {
+        case_sensitive: options.case_sensitive,
+        preserve_case: options.preserve_case,
+        whole_word: options.whole_word,
+        links: LinkProtection::NONE,
+    };
     for (find, replace) in options.rules() {
-        let (next, found) = replace_line(
-            &output,
-            find,
-            replace,
-            options.case_sensitive,
-            LinkProtection::NONE,
-        );
+        let (next, found) = replace_line(&output, find, replace, policy);
         output = next;
         count += found;
     }
@@ -1798,8 +2191,130 @@ fn accumulate_skips(target: &mut Vec<SkippedRecord>, total: &mut usize, skips: V
     target.extend(skips);
 }
 
-fn push_skip(target: &mut Vec<SkippedRecord>, path: String, reason: String) {
-    target.push(SkippedRecord { path, reason });
+fn push_skip(
+    target: &mut Vec<SkippedRecord>,
+    path: String,
+    reason: String,
+    category: SkipCategory,
+    contains_find_term: bool,
+    is_branding_asset: bool,
+) {
+    target.push(SkippedRecord {
+        path,
+        reason,
+        category,
+        contains_find_term,
+        is_branding_asset,
+    });
+}
+
+pub fn is_license_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    let stem = upper.split('.').next().unwrap_or(&upper);
+    matches!(
+        stem,
+        "LICENSE" | "LICENCE" | "NOTICE" | "COPYING" | "PATENTS" | "UNLICENSE"
+    )
+}
+
+pub fn is_branding_asset_path(path: &Path, options: &ScanOptions) -> bool {
+    let ext = extension_name(path);
+    let is_visual = matches!(
+        ext.as_str(),
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".ico" | ".icns" | ".bmp" | ".gif" | ".tiff" | ".psd"
+    );
+    let lower_name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let asset_keyword = [
+        "logo", "icon", "favicon", "banner", "splash", "brand", "wordmark",
+    ]
+    .iter()
+    .any(|kw| lower_name.contains(kw));
+    let matches_find = options
+        .rules()
+        .any(|(find, _)| brand_rules::find_next_match(&lower_name, find, false).is_some());
+    is_visual && (asset_keyword || matches_find) || matches!(ext.as_str(), ".ico" | ".icns")
+}
+
+pub fn classify_skip_category(path: &Path, reason: &str) -> SkipCategory {
+    let lower_reason = reason.to_ascii_lowercase();
+    if lower_reason.contains("license") {
+        return SkipCategory::LicenseProtected;
+    }
+    if lower_reason.contains("digitally signed") {
+        return SkipCategory::SignedOffice;
+    }
+    if lower_reason.contains("larger than")
+        || lower_reason.contains("grew beyond")
+        || lower_reason.contains("64 mib")
+        || lower_reason.contains("128 mib")
+        || lower_reason.contains("512 mib")
+    {
+        return SkipCategory::TooLarge;
+    }
+    if lower_reason.contains("symbolic link") || lower_reason.contains("reparse") {
+        return SkipCategory::Symlink;
+    }
+    if lower_reason.contains("could not") {
+        return SkipCategory::PermissionOrIo;
+    }
+    match extension_name(path).as_str() {
+        ".exe" | ".dll" | ".sys" | ".lib" | ".so" | ".dylib" | ".pdb" | ".obj" | ".o"
+        | ".class" | ".wasm" | ".node" | ".bin" | ".msi" => SkipCategory::BinaryExecutable,
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".ico" | ".icns" | ".bmp" | ".gif" | ".tiff"
+        | ".psd" | ".mp3" | ".mp4" | ".wav" | ".ogg" | ".avi" | ".mov" | ".mkv" | ".woff"
+        | ".woff2" | ".ttf" | ".otf" | ".eot" => SkipCategory::ImageOrAsset,
+        ".pdf" | ".doc" | ".xls" | ".ppt" | ".rtf" => SkipCategory::Document,
+        ".zip" | ".tar" | ".gz" | ".tgz" | ".7z" | ".rar" | ".xz" | ".bz2" | ".zst" => {
+            SkipCategory::Archive
+        }
+        _ if lower_reason.contains("binary") || lower_reason.contains("encoding") => {
+            SkipCategory::Encoding
+        }
+        _ => SkipCategory::Other,
+    }
+}
+
+pub fn binary_contains_any_term(bytes: &[u8], options: &ScanOptions) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    for (find, _) in options.rules() {
+        if find.len() < 2 {
+            continue;
+        }
+        let needle = find.as_bytes();
+        if needle.len() <= bytes.len()
+            && bytes.windows(needle.len()).any(|w| {
+                if options.case_sensitive {
+                    w == needle
+                } else if needle.is_ascii() {
+                    w.eq_ignore_ascii_case(needle)
+                } else {
+                    w == needle
+                }
+            })
+        {
+            return true;
+        }
+        // Check UTF-16LE and UTF-16BE representations (common in Windows EXE/DLL resources).
+        let utf16_units: Vec<u16> = find.encode_utf16().collect();
+        let le_bytes: Vec<u8> = utf16_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        if le_bytes.len() <= bytes.len() && bytes.windows(le_bytes.len()).any(|w| w == le_bytes) {
+            return true;
+        }
+        let be_bytes: Vec<u8> = utf16_units.iter().flat_map(|u| u.to_be_bytes()).collect();
+        if be_bytes.len() <= bytes.len() && bytes.windows(be_bytes.len()).any(|w| w == be_bytes) {
+            return true;
+        }
+    }
+    false
 }
 
 fn report_progress(
@@ -1845,8 +2360,7 @@ fn replace_ooxml(
     bytes: &[u8],
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    include_urls: LinkProtection,
+    policy: MatchPolicy,
 ) -> Result<(Vec<u8>, usize), String> {
     use std::io::{Cursor, Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -1872,6 +2386,9 @@ fn replace_ooxml(
         let mut entry = archive
             .by_index(index)
             .map_err(|_| "Could not read an Office package entry".to_owned())?;
+        if entry.encrypted() || entry.is_symlink() || entry.enclosed_name().is_none() {
+            return Err("Office package contains an encrypted, linked, or unsafe entry".to_owned());
+        }
         total_uncompressed = total_uncompressed.saturating_add(entry.size());
         if total_uncompressed > 512 * 1024 * 1024 {
             return Err(
@@ -1902,8 +2419,7 @@ fn replace_ooxml(
             if (lower_name.ends_with(".xml") || lower_name.ends_with(".rels"))
                 && let Ok(xml) = std::str::from_utf8(&content)
             {
-                let (changed, count) =
-                    replace_xml(xml, find, replace, case_sensitive, include_urls);
+                let (changed, count) = replace_xml(xml, find, replace, policy);
                 if count > 0 {
                     content = changed.into_bytes();
                     occurrence_count = occurrence_count.saturating_add(count);
@@ -1926,25 +2442,13 @@ fn replace_ooxml(
     Ok((cursor.into_inner(), occurrence_count))
 }
 
-fn replace_xml(
-    xml: &str,
-    find: &str,
-    replace: &str,
-    case_sensitive: bool,
-    include_urls: LinkProtection,
-) -> (String, usize) {
+fn replace_xml(xml: &str, find: &str, replace: &str, policy: MatchPolicy) -> (String, usize) {
     let mut output = String::with_capacity(xml.len());
     let mut cursor = 0usize;
     let mut count = 0usize;
     while let Some(relative_start) = xml[cursor..].find('<') {
         let start = cursor + relative_start;
-        let (text, found) = replace_xml_text(
-            &xml[cursor..start],
-            find,
-            replace,
-            case_sensitive,
-            include_urls,
-        );
+        let (text, found) = replace_xml_text(&xml[cursor..start], find, replace, policy);
         output.push_str(&text);
         count += found;
         let Some(tag_length) = xml_tag_end(&xml[start..]) else {
@@ -1953,8 +2457,8 @@ fn replace_xml(
         };
         let end = start + tag_length;
         let tag = &xml[start..end];
-        let (tag, found) = if include_urls != LinkProtection::ALL {
-            replace_link_attributes(tag, find, replace, case_sensitive, include_urls)
+        let (tag, found) = if policy.links != LinkProtection::ALL {
+            replace_link_attributes(tag, find, replace, policy)
         } else {
             (tag.to_owned(), 0)
         };
@@ -1963,23 +2467,16 @@ fn replace_xml(
         cursor = end;
     }
     if cursor < xml.len() {
-        let (text, found) =
-            replace_xml_text(&xml[cursor..], find, replace, case_sensitive, include_urls);
+        let (text, found) = replace_xml_text(&xml[cursor..], find, replace, policy);
         output.push_str(&text);
         count += found;
     }
     (output, count)
 }
 
-fn replace_xml_text(
-    text: &str,
-    find: &str,
-    replace: &str,
-    case_sensitive: bool,
-    protect_urls: LinkProtection,
-) -> (String, usize) {
+fn replace_xml_text(text: &str, find: &str, replace: &str, policy: MatchPolicy) -> (String, usize) {
     let escaped = xml_escape_text(replace);
-    replace_line(text, find, &escaped, case_sensitive, protect_urls)
+    replace_line(text, find, &escaped, policy)
 }
 
 fn xml_tag_end(rest: &str) -> Option<usize> {
@@ -2006,8 +2503,7 @@ fn replace_link_attributes(
     tag: &str,
     find: &str,
     replace: &str,
-    case_sensitive: bool,
-    protected: LinkProtection,
+    policy: MatchPolicy,
 ) -> (String, usize) {
     let attributes = xml_attribute_values(tag);
     let external_relationship = attributes.iter().any(|(name, range, _)| {
@@ -2017,6 +2513,10 @@ fn replace_link_attributes(
     let mut output = String::with_capacity(tag.len());
     let mut cursor = 0;
     let mut total = 0;
+    let attr_policy = MatchPolicy {
+        links: LinkProtection::NONE,
+        ..policy
+    };
     for (name, range, quote) in attributes {
         let value = &tag[range.clone()];
         let lower_name = name.to_ascii_lowercase();
@@ -2029,15 +2529,14 @@ fn replace_link_attributes(
         let scheme = URL_PREFIXES
             .iter()
             .find(|prefix| lower_value.starts_with(**prefix));
-        if !is_link || protected.protects(scheme.copied().unwrap_or("")) {
+        if !is_link || policy.links.protects(scheme.copied().unwrap_or("")) {
             continue;
         }
         let (changed, count) = replace_line(
             value,
             find,
             &xml_escape_attribute(replace, quote),
-            case_sensitive,
-            LinkProtection::NONE,
+            attr_policy,
         );
         if count > 0 {
             output.push_str(&tag[cursor..range.start]);

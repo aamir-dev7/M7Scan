@@ -3,7 +3,7 @@ name = "m7scan"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Windows bulk find and replace with preview, export, and in-place recovery"
+description = "Windows bulk find, replace, and open-source repo rebranding tool with preview, Git rebrand, leftover audit, and recovery"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aamir-dev7/M7Scan"
 

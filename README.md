@@ -19,7 +19,20 @@ M7Scan is a Windows desktop find and replace tool for folders and software proje
 
 **All Modify** searches every checked item, including file names, folder names, links, and supported archive contents. Use **Custom** when you need tighter control: include or exclude folders and extensions, skip names or file contents, choose how Git files are handled, and protect HTTP, HTTPS, or other supported links.
 
-Before writing anything, M7Scan shows matches and skipped files. From there, export a separate folder with the same name as the source, or use **Apply in Same Folder**. In-place apply writes only files whose contents changed and keeps the originals in a recovery folder so the last apply can be restored.
+Before writing anything, M7Scan shows color-highlighted diffs, renamed paths, skipped files, and binary asset alerts. From there, click **Export Copy...** for a separate rebranded folder, or **Apply in Same Folder...** to update in place. In-place apply writes only changed files and keeps originals (including original `.git` when Git rebranding is used) in a sibling `.m7scan-recovery-*` folder so the change can be restored anytime—even after restarting M7Scan.
+
+## Smart Repo Rebranding
+
+- **Case-preserving replacement** (`abc` → `xyz`, `ABC` → `XYZ`, `Abc` → `Xyz`)
+- **Auto-expand brand variants** (`PascalCase`, `camelCase`, `kebab-case`, `snake_case`, `SCREAMING_SNAKE_CASE`, `dot.case`, flat lower/upper) with toggleable preview chips
+- **Whole-word matching** to avoid corrupting unrelated substrings (e.g., leaving `abacus` alone when replacing `abc`)
+- **Safe Git rebranding** via `git.exe` (never corrupts raw `.git/` binaries):
+  - **Leave Git untouched** (default)
+  - **Fresh Git repo (Recommended):** cleanest and fastest for zero leftovers — replaces `.git` with a fresh repo, branch, author/email, optional `origin` URL, and initial commit
+  - **Rewrite Git history (Advanced):** rewrites commit/tag messages, author/committer identities, branch/tag names, and remote URLs using `git fast-export` / `git fast-import`
+- **License file protection** (on by default): protects `LICENSE*`, `LICENCE*`, `NOTICE*`, `COPYING*`, `PATENTS*`, and `UNLICENSE*`
+- **Read-only binary leftover probe & branding asset alerts**: flags skipped executables/images containing matching ASCII or UTF-16 bytes so you know what to review manually
+- **Zero-Leftover Audit & Presets**: inspect remaining content, path, binary, and Git leftovers right in the UI, save JSON audit reports, and save/load reusable `*.m7scan-preset.json` presets
 
 ## What M7Scan can edit
 

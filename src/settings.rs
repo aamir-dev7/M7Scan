@@ -26,16 +26,19 @@ pub struct AppSettings {
     pub appearance: Appearance,
     #[serde(rename = "match_case_sensitive")]
     pub case_sensitive: bool,
-    #[serde(rename = "include_url_values")]
-    pub include_urls: bool,
+    pub preserve_case: bool,
+    pub whole_word: bool,
     #[serde(rename = "skip_git_internals")]
     pub skip_git: bool,
     // Use a new persisted key so the old prototype's default-on ignore setting cannot silently
     // hide most of a project after an upgrade.
     #[serde(rename = "respect_ignore_rules")]
     pub respect_gitignore: bool,
+    pub protect_license_files: bool,
+    pub detect_binary_leftovers: bool,
     #[serde(rename = "scan_file_limit_mib")]
     pub max_file_size_mib: u64,
+    pub last_recovery_path: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -43,10 +46,14 @@ impl Default for AppSettings {
         Self {
             appearance: Appearance::System,
             case_sensitive: false,
-            include_urls: true,
+            preserve_case: true,
+            whole_word: false,
             skip_git: true,
             respect_gitignore: false,
+            protect_license_files: true,
+            detect_binary_leftovers: true,
             max_file_size_mib: 128,
+            last_recovery_path: None,
         }
     }
 }

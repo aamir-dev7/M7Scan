@@ -101,9 +101,28 @@ impl Inventory {
         })
     }
 
-    pub fn show_tree(&self, ui: &mut egui::Ui, excluded: &mut BTreeSet<PathBuf>) -> bool {
-        show_entries(ui, &self.roots, Path::new(""), false, excluded)
+    pub fn show_tree(
+        &self,
+        ui: &mut egui::Ui,
+        excluded: &mut BTreeSet<PathBuf>,
+        filter: &str,
+    ) -> bool {
+        let needle = filter.trim().to_lowercase();
+        show_entries(ui, &self.roots, Path::new(""), false, excluded, &needle)
     }
+}
+
+fn entry_matches_filter(entry: &Entry, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if entry.name.to_lowercase().contains(needle) {
+        return true;
+    }
+    entry
+        .children
+        .iter()
+        .any(|c| entry_matches_filter(c, needle))
 }
 
 fn show_entries(
@@ -112,22 +131,30 @@ fn show_entries(
     parent: &Path,
     inherited: bool,
     excluded: &mut BTreeSet<PathBuf>,
+    needle: &str,
 ) -> bool {
     let id = ui.make_persistent_id(("inventory page", parent));
     let limit = ui
         .data(|data| data.get_temp::<usize>(id))
         .unwrap_or(PAGE_SIZE);
     let mut changed = false;
-    for entry in entries.iter().take(limit) {
+    let filtered: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| entry_matches_filter(entry, needle))
+        .collect();
+    for entry in filtered.iter().take(limit).copied() {
         let explicitly_excluded = excluded.contains(&entry.path);
         let mut checked = !inherited && !explicitly_excluded;
         ui.push_id(&entry.path, |ui| {
             if entry.directory {
-                let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     ui.make_persistent_id("folder"),
                     parent.as_os_str().is_empty(),
                 );
+                if !needle.is_empty() {
+                    state.set_open(true);
+                }
                 state
                     .show_header(ui, |ui| {
                         if ui
@@ -148,8 +175,14 @@ fn show_entries(
                         }
                     })
                     .body(|ui| {
-                        changed |=
-                            show_entries(ui, &entry.children, &entry.path, !checked, excluded);
+                        changed |= show_entries(
+                            ui,
+                            &entry.children,
+                            &entry.path,
+                            !checked,
+                            excluded,
+                            needle,
+                        );
                     });
             } else {
                 ui.horizontal(|ui| {
@@ -173,9 +206,9 @@ fn show_entries(
             }
         }
     }
-    if entries.len() > limit
+    if filtered.len() > limit
         && ui
-            .button(format!("Show more ({} remaining)", entries.len() - limit))
+            .button(format!("Show more ({} remaining)", filtered.len() - limit))
             .clicked()
     {
         ui.data_mut(|data| data.insert_temp(id, limit + PAGE_SIZE));

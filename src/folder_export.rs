@@ -1,4 +1,7 @@
-use crate::scanner::{self, ScanOptions, ScanSummary};
+use crate::{
+    git_rebrand::{self, GitConfig, GitMode, GitRebrandOutcome, GitRuleSet},
+    scanner::{self, ScanOptions, ScanSummary},
+};
 use crossbeam_channel::Sender;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -30,6 +33,7 @@ struct PlannedFile {
 pub struct FolderExportPlan {
     inputs: Vec<PathBuf>,
     options: ScanOptions,
+    git_config: GitConfig,
     files: BTreeMap<PathBuf, PlannedFile>,
     path_matches: HashSet<PathBuf>,
     match_count: usize,
@@ -37,12 +41,30 @@ pub struct FolderExportPlan {
 }
 
 impl FolderExportPlan {
+    #[cfg(test)]
     pub fn from_summary(summary: &ScanSummary, options: ScanOptions) -> Result<Self, String> {
+        Self::from_summary_with_git(summary, options, GitConfig::default())
+    }
+
+    pub fn from_summary_with_git(
+        summary: &ScanSummary,
+        options: ScanOptions,
+        git_config: GitConfig,
+    ) -> Result<Self, String> {
         if summary.cancelled {
-            return Err("Scan cancel hua tha. Export se pehle dobara preview karo.".to_owned());
+            return Err(
+                "The preview scan was cancelled. Run Preview Changes again before exporting."
+                    .to_owned(),
+            );
         }
-        if summary.match_count == 0 && summary.path_match_count == 0 {
-            return Err("Koi text ya file/folder name match nahi mila.".to_owned());
+        if summary.match_count == 0
+            && summary.path_match_count == 0
+            && git_config.mode == GitMode::LeaveUntouched
+        {
+            return Err(
+                "No text or file/folder name matches were found, and no Git rebrand action is selected."
+                    .to_owned(),
+            );
         }
         let files = summary
             .matched_files
@@ -62,11 +84,29 @@ impl FolderExportPlan {
         Ok(Self {
             inputs: summary.inputs.clone(),
             options,
+            git_config,
             files,
             path_matches,
             match_count: summary.match_count,
             path_match_count: summary.path_match_count,
         })
+    }
+
+    pub fn git_config(&self) -> &GitConfig {
+        &self.git_config
+    }
+
+    pub fn git_rules(&self) -> GitRuleSet {
+        GitRuleSet {
+            pairs: self
+                .options
+                .rules()
+                .map(|(f, r)| (f.to_owned(), r.to_owned()))
+                .collect(),
+            case_sensitive: self.options.case_sensitive,
+            preserve_case: self.options.preserve_case,
+            whole_word: self.options.whole_word,
+        }
     }
 
     pub fn match_count(&self) -> usize {
@@ -118,6 +158,7 @@ pub struct FolderExportResult {
     pub renamed_paths: usize,
     pub skipped_entries: usize,
     pub match_count: usize,
+    pub git_outcome: Option<GitRebrandOutcome>,
 }
 
 pub enum FolderExportEvent {
@@ -299,6 +340,13 @@ fn export_inner(
     if let Err(error) = copy_result {
         return Err(cleanup_staging(&staging, error));
     }
+    let mut git_outcome = None;
+    if plan.single_folder().is_some() && plan.git_config.mode != GitMode::LeaveUntouched {
+        check_cancelled(cancel).map_err(|error| cleanup_staging(&staging, error))?;
+        git_outcome =
+            git_rebrand::apply_git_rebrand(&staging, &plan.git_config, &plan.git_rules(), cancel)
+                .map_err(|error| cleanup_staging(&staging, error))?;
+    }
     check_cancelled(cancel).map_err(|error| cleanup_staging(&staging, error))?;
     in_place::rename_no_replace(&staging, &output_path).map_err(|error| {
         cleanup_staging(
@@ -315,6 +363,7 @@ fn export_inner(
         renamed_paths: stats.renamed_paths,
         skipped_entries: stats.skipped_entries,
         match_count: plan.match_count,
+        git_outcome,
     })
 }
 
@@ -377,6 +426,13 @@ fn copy_tree(
             .unwrap_or(&source_path)
             .to_path_buf();
         let file_name = entry.file_name();
+        if plan.git_config.mode == GitMode::FreshInit
+            && stack.len() == 1
+            && file_name == std::ffi::OsStr::new(".git")
+        {
+            pending_matches.retain(|p| !p.starts_with(&source_path));
+            continue;
+        }
         let metadata = fs::symlink_metadata(&source_path)
             .map_err(|e| format!("Could not inspect {}: {e}", source_rel.display()))?;
         if is_reparse_point(&metadata) {
@@ -738,6 +794,7 @@ fn create_work_directory(parent: &Path, prefix: &str, suffix: &str) -> Result<Pa
 }
 
 fn cleanup_staging(path: &Path, error: String) -> String {
+    crate::git_rebrand::clear_readonly_recursive(path);
     match fs::remove_dir_all(path) {
         Ok(()) => error,
         Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => error,

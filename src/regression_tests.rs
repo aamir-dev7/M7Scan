@@ -315,3 +315,244 @@ fn in_place_conflicts_and_stale_previews_leave_source_intact() {
     assert_eq!(fs::read(source.join("Maple.txt")).unwrap(), b"Other");
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
+
+#[test]
+fn preserve_case_whole_word_and_unicode_case_folding() {
+    let fixture = Fixture::new("smart-rules");
+    let source = fixture.0.join("src");
+    fs::create_dir(&source).unwrap();
+    let sample = source.join("app.txt");
+    fs::write(
+        &sample,
+        "abc ABC Abc abacus my_abc_app my-abc-app Café".as_bytes(),
+    )
+    .unwrap();
+    let opts = scanner::ScanOptions {
+        find: "abc".into(),
+        replace: "xyz".into(),
+        preserve_case: true,
+        whole_word: true,
+        include_urls: true,
+        max_file_size_mib: 128,
+        ..Default::default()
+    };
+    let (out, hits) =
+        scanner::apply_file_rules(&sample, &fs::read(&sample).unwrap(), &opts).unwrap();
+    assert_eq!(hits, 4);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "xyz XYZ Xyz abacus my_abc_app my-xyz-app Café"
+    );
+
+    let unicode_opts = scanner::ScanOptions {
+        find: "café".into(),
+        replace: "tea".into(),
+        preserve_case: true,
+        include_urls: true,
+        max_file_size_mib: 128,
+        ..Default::default()
+    };
+    let (u_out, u_hits) =
+        scanner::apply_file_rules(&sample, "Café CAFÉ".as_bytes(), &unicode_opts).unwrap();
+    assert_eq!(u_hits, 2);
+    assert_eq!(String::from_utf8(u_out).unwrap(), "Tea TEA");
+}
+
+#[test]
+fn license_protection_and_binary_leftover_probe() {
+    let fixture = Fixture::new("license-bin");
+    let source = fixture.0.join("repo");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("LICENSE"), b"Copyright abc").unwrap();
+    fs::write(source.join("NOTICE.md"), b"Notice abc").unwrap();
+    fs::write(source.join("app.txt"), b"Hello abc").unwrap();
+    let mut bin = vec![0u8, 0x7f, 0x45, 0x4c, 0x46, 0x00, 0x00];
+    bin.extend_from_slice(b"abc-embedded-string");
+    fs::write(source.join("logo.png"), &bin).unwrap();
+
+    let opts = scanner::ScanOptions {
+        find: "abc".into(),
+        replace: "xyz".into(),
+        include_urls: true,
+        protect_license_files: true,
+        detect_binary_leftovers: true,
+        max_file_size_mib: 128,
+        ..Default::default()
+    };
+    let summary = preview(&source, opts);
+    assert_eq!(summary.matched_files.len(), 1);
+    assert!(
+        summary
+            .skipped_examples
+            .iter()
+            .any(|s| s.path == "LICENSE" && s.category == scanner::SkipCategory::LicenseProtected)
+    );
+    assert!(summary.skipped_examples.iter().any(|s| s.path == "NOTICE.md" && s.category == scanner::SkipCategory::LicenseProtected));
+    let bin_skip = summary
+        .skipped_examples
+        .iter()
+        .find(|s| s.path.ends_with("logo.png"))
+        .unwrap();
+    assert!(bin_skip.contains_find_term);
+    assert!(bin_skip.is_branding_asset);
+}
+
+#[test]
+fn relative_office_link_not_blocked_by_other_scheme_protection() {
+    let xml = br#"<w:document><w:hyperlink href="docs/abc.html">abc</w:hyperlink><w:hyperlink href="ftp://abc.test/file">x</w:hyperlink></w:document>"#;
+    let office = zip(&[("word/document.xml", xml)]);
+    let mut opts = options();
+    opts.find = "abc".into();
+    opts.replace = "xyz".into();
+    opts.protected_links.other = true;
+    let (after, hits) =
+        scanner::apply_file_rules(Path::new("sample.docx"), &office, &opts).unwrap();
+    assert_eq!(hits, 2);
+    let mut output = String::new();
+    zip::ZipArchive::new(Cursor::new(after))
+        .unwrap()
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(output.contains("href=\"docs/xyz.html\""));
+    assert!(output.contains("href=\"ftp://abc.test/file\""));
+}
+
+#[test]
+fn archive_preview_generates_example() {
+    let fixture = Fixture::new("arch-preview");
+    let source = fixture.0.join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("bundle.zip"),
+        zip(&[("notes.txt", b"Hello Maple world")]),
+    )
+    .unwrap();
+    let summary = preview(&source, options());
+    assert_eq!(summary.match_count, 1);
+    assert_eq!(summary.examples.len(), 1);
+    assert!(summary.examples[0].path.contains("bundle.zip :: notes.txt"));
+    assert!(summary.examples[0].after.contains("Birch"));
+}
+
+#[test]
+fn preset_round_trip_and_readonly_cleanup() {
+    let fixture = Fixture::new("preset");
+    let preset_path = fixture.0.join("brand.m7scan-preset.json");
+    let p = crate::preset::RebrandPreset {
+        find: "abc".into(),
+        replace: "xyz".into(),
+        auto_expand_variants: true,
+        protect_license_files: true,
+        git_mode: crate::git_rebrand::GitMode::FreshInit,
+        ..Default::default()
+    };
+    crate::preset::save_preset(&preset_path, &p).unwrap();
+    let loaded = crate::preset::load_preset(&preset_path).unwrap();
+    assert_eq!(loaded.find, "abc");
+    assert_eq!(loaded.replace, "xyz");
+    assert!(loaded.auto_expand_variants);
+    assert!(loaded.protect_license_files);
+    assert_eq!(loaded.git_mode, crate::git_rebrand::GitMode::FreshInit);
+
+    let ro_dir = fixture.0.join("ro");
+    fs::create_dir(&ro_dir).unwrap();
+    let ro_file = ro_dir.join("pack.idx");
+    fs::write(&ro_file, b"readonly").unwrap();
+    let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_file, perms).unwrap();
+    crate::git_rebrand::clear_readonly_and_remove(&ro_dir).unwrap();
+    assert!(!ro_dir.exists());
+}
+
+#[test]
+fn git_fresh_init_export_and_in_place_restore() {
+    let fixture = Fixture::new("git-e2e");
+    let source = fixture.0.join("abc-repo");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("README.md"), b"# abc\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = crate::git_rebrand::git_command()
+            .arg("-C")
+            .arg(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "abc dev"]);
+    run(&["config", "user.email", "dev@abc.test"]);
+    run(&["remote", "add", "origin", "https://github.com/abc/abc.git"]);
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "Initial abc"]);
+
+    let opts = scanner::ScanOptions {
+        find: "abc".into(),
+        replace: "xyz".into(),
+        preserve_case: true,
+        include_urls: true,
+        skip_git: true,
+        protect_license_files: true,
+        max_file_size_mib: 128,
+        ..Default::default()
+    };
+    let git_cfg = crate::git_rebrand::GitConfig {
+        mode: crate::git_rebrand::GitMode::FreshInit,
+        branch: "main".into(),
+        author_name: "xyz dev".into(),
+        author_email: "dev@xyz.test".into(),
+        commit_message: "Initial xyz".into(),
+        remote_origin: "https://github.com/xyz/xyz.git".into(),
+        ..Default::default()
+    };
+    let summary = preview(&source, opts.clone());
+    let plan = folder_export::FolderExportPlan::from_summary_with_git(
+        &summary,
+        opts.clone(),
+        git_cfg.clone(),
+    )
+    .unwrap();
+    let dest = fixture.0.join("out");
+    fs::create_dir(&dest).unwrap();
+    let exported = export(plan.clone(), &dest, false).unwrap();
+    assert!(exported.git_outcome.is_some());
+    let check = audit::verify(
+        exported.output_path.clone(),
+        opts.clone(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(check.total_leftovers(), 0);
+
+    // Also test in-place + restore brings back original .git and README.md.
+    let applied = apply_same(plan).unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("README.md")).unwrap(),
+        "# xyz\n"
+    );
+    let recovery = applied.recovery_path.unwrap();
+    folder_export::restore_in_same_folder(&recovery).unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("README.md")).unwrap(),
+        "# abc\n"
+    );
+    let log = String::from_utf8(
+        crate::git_rebrand::git_command()
+            .arg("-C")
+            .arg(&source)
+            .args(["log", "--format=%s"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(log.contains("Initial abc"));
+}
