@@ -50,7 +50,7 @@ M7Scan matches literal text; it does not parse programming languages. Review the
 
 ## Get M7Scan
 
-Prebuilt Windows downloads and SHA-256 checksums will be listed on [GitHub Releases](https://github.com/aamir-dev7/M7Scan/releases) when a release is published. Until then, build M7Scan from source using the commands below. Preview builds are unsigned, so Windows may show a publisher warning; check the release checksum before running a downloaded file.
+Prebuilt Windows downloads (`M7Scan-v*-Setup-x64.exe` installer wizard, `M7Scan-v*-Portable-x64.exe` standalone app, and `SHA256SUMS.txt` checksums) are published automatically on [GitHub Releases](https://github.com/aamir-dev7/M7Scan/releases) for every tagged release. You can also build M7Scan from source using the commands below. Preview builds are unsigned, so Windows may show a publisher warning; check the release checksum before running a downloaded file.
 
 ## Build from source
 

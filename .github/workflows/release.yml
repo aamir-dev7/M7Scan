@@ -33,16 +33,49 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Package executable and SHA-256 checksum
+      - name: Ensure Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) could not be located."
+          }
+
+      - name: Build Windows Installer Setup EXE, Portable EXE, and SHA-256 checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $tag = "${{ github.ref_name }}"
-          $exeName = "m7scan-$tag-windows-x64.exe"
-          Copy-Item "target\x86_64-pc-windows-msvc\release\m7scan.exe" "dist\$exeName"
-          $hash = (Get-FileHash "dist\$exeName" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $exeName" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          $version = $tag.TrimStart("v")
+          if ($version -notmatch '^\d+\.\d+\.\d+') {
+            $cargo = Get-Content Cargo.toml -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              $version = "0.1.1"
+            }
+          }
+
+          # Portable standalone executable
+          $portableName = "M7Scan-v$version-Portable-x64.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\m7scan.exe" "dist\$portableName"
+
+          # Inno Setup Installer Wizard executable
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "installer\M7Scan.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # SHA-256 checksums for all release executables
+          $checksumLines = Get-ChildItem "dist\*.exe" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksumLines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+
           Get-ChildItem dist | Format-Table Name, Length
+          Get-Content dist\SHA256SUMS.txt
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
